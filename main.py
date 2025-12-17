@@ -27,7 +27,7 @@ app = FastAPI(
 )
 
 # =========================================================
-# Columns (HARUS sama dengan training)
+# Columns (HARUS sama seperti training)
 # =========================================================
 FEATURE_COLUMNS = [
     "Type",
@@ -49,12 +49,6 @@ RAW_NUM_COLS = [
     "Tool wear [min]",
 ]
 
-# ✅ Hanya fitur yang wajar drift (environment-dependent)
-ADAPTIVE_COLS = [
-    "Air temperature [K]",
-    "Process temperature [K]",
-]
-
 LABEL_MAP = {
     0: "Normal",
     1: "Tool Wear Failure (TWF)",
@@ -69,7 +63,6 @@ LABEL_MAP = {
 # =========================================================
 CSV_PATH = os.getenv("CSV_PATH", "sensor_readings_rows.csv")
 
-# mapping kolom CSV kamu -> nama kolom model
 CSV_TO_MODEL_COLS = {
     "air_temp": "Air temperature [K]",
     "process_temp": "Process temperature [K]",
@@ -94,7 +87,7 @@ def load_csv_on_startup():
 
     PROD_DF = pd.read_csv(CSV_PATH)
 
-    # rename kolom agar match ke nama fitur model
+    # rename kolom supaya match ke model
     rename_map = {k: v for k, v in CSV_TO_MODEL_COLS.items() if k in PROD_DF.columns}
     PROD_DF = PROD_DF.rename(columns=rename_map)
 
@@ -109,7 +102,6 @@ def load_csv_on_startup():
 
     print(f"[INFO] CSV loaded: {CSV_PATH} | shape={PROD_DF.shape}")
     print(f"[INFO] CSV mean/std computed for cols: {existing}")
-    print(f"[INFO] Partial adaptation enabled for: {ADAPTIVE_COLS}")
 
 
 # =========================================================
@@ -125,9 +117,9 @@ class SensorInput(BaseModel):
 
 
 # =========================================================
-# Build features (partial adaptation + feature engineering)
+# Build features (TIDAK adaptasi input untuk model)
 # =========================================================
-def build_features(data: SensorInput) -> pd.DataFrame:
+def build_features_for_model(data: SensorInput) -> pd.DataFrame:
     df = pd.DataFrame([{
         "Type": data.type,
         "Air temperature [K]": data.air_temperature,
@@ -137,14 +129,7 @@ def build_features(data: SensorInput) -> pd.DataFrame:
         "Tool wear [min]": data.tool_wear,
     }])
 
-    # ✅ PARTIAL ADAPTATION (hanya suhu)
-    # Jangan adaptasi semua fitur karena bisa bikin iso/model jadi "asing"
-    if PROD_MEAN is not None and PROD_STD is not None:
-        adaptive = [c for c in ADAPTIVE_COLS if c in df.columns and c in PROD_MEAN.index]
-        if adaptive:
-            df[adaptive] = (df[adaptive] - PROD_MEAN[adaptive]) / PROD_STD[adaptive]
-
-    # Encode Type (harus sama seperti training)
+    # Encode Type (sama seperti training)
     df["Type"] = type_encoder.transform(df["Type"])
 
     # Feature engineering (sama seperti training)
@@ -156,28 +141,62 @@ def build_features(data: SensorInput) -> pd.DataFrame:
 
 
 # =========================================================
+# Helper: distribution info (z-score) dari CSV produksi
+# (buat pembelajaran, TIDAK masuk ke model)
+# =========================================================
+def get_distribution_info(data: SensorInput):
+    if PROD_MEAN is None or PROD_STD is None:
+        return None
+
+    # hitung z-score untuk suhu saja (contoh paling relevan)
+    # kalau std 0 sudah diganti 1.0 di startup
+    air_z = (data.air_temperature - float(PROD_MEAN["Air temperature [K]"])) / float(PROD_STD["Air temperature [K]"])
+    proc_z = (data.process_temperature - float(PROD_MEAN["Process temperature [K]"])) / float(PROD_STD["Process temperature [K]"])
+    tempdiff = data.process_temperature - data.air_temperature
+
+    return {
+        "reference": "production_csv",
+        "air_temperature_z": float(air_z),
+        "process_temperature_z": float(proc_z),
+        "temp_diff": float(tempdiff),
+        "note": "z-score hanya untuk referensi pembelajaran (input ke model tidak diubah)"
+    }
+
+
+# =========================================================
 # Endpoint predict
 # =========================================================
 @app.post("/predict")
 def predict(data: SensorInput):
-    df = build_features(data)
+    # fitur untuk model (tanpa adaptasi)
+    df = build_features_for_model(data)
     X = df[FEATURE_COLUMNS]
 
     # Scaling untuk anomaly + binary (sesuai training)
     X_bin_scaled = scaler_bin.transform(X)
-    X_bin_scaled_df = pd.DataFrame(X_bin_scaled, columns=FEATURE_COLUMNS)  # biar LGBM nggak warning
+    X_bin_scaled_df = pd.DataFrame(X_bin_scaled, columns=FEATURE_COLUMNS)
 
     # IsolationForest (pakai numpy karena fitted tanpa feature names)
     anomaly_flag = iso.predict(X_bin_scaled)[0]
-    if anomaly_flag == -1:
-        return {"status": "anomaly", "message": "Unknown / Anomaly detected"}
+    dist_info = get_distribution_info(data)
 
-    # Binary (failure or normal)
+    if anomaly_flag == -1:
+        return {
+            "status": "anomaly",
+            "message": "Unknown / Anomaly detected",
+            "distribution_info": dist_info
+        }
+
+    # Binary classification
     is_failure = int(binary_model.predict(X_bin_scaled_df)[0])
     if is_failure == 0:
-        return {"status": "normal", "prediction": "Normal"}
+        return {
+            "status": "normal",
+            "prediction": "Normal",
+            "distribution_info": dist_info
+        }
 
-    # Multiclass (jenis failure)
+    # Multiclass classification
     X_multi_scaled = scaler_m.transform(X)
     X_multi_scaled_df = pd.DataFrame(X_multi_scaled, columns=FEATURE_COLUMNS)
     failure_class = int(multi_model.predict(X_multi_scaled_df)[0])
@@ -186,6 +205,7 @@ def predict(data: SensorInput):
         "status": "failure",
         "failure_type": LABEL_MAP.get(failure_class, "Unknown"),
         "failure_code": failure_class,
+        "distribution_info": dist_info
     }
 
 
@@ -196,6 +216,5 @@ def predict(data: SensorInput):
 def health_check():
     return {
         "status": "API is running",
-        "csv_loaded": PROD_DF is not None,
-        "partial_adaptation_cols": ADAPTIVE_COLS,
+        "csv_loaded": PROD_DF is not None
     }
