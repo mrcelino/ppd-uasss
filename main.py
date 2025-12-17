@@ -7,7 +7,7 @@ import os
 # =========================================================
 # Load models & preprocessors
 # =========================================================
-iso = joblib.load("model_iso.pkl")
+# iso = joblib.load("model_iso.pkl")  # Not used anymore, replaced with quantile-based bounds
 binary_model = joblib.load("model_binary_best.pkl")
 multi_model = joblib.load("model_multi_best.pkl")
 type_encoder = joblib.load("type_encoder.pkl")
@@ -74,14 +74,17 @@ CSV_TO_MODEL_COLS = {
 PROD_DF = None
 PROD_MEAN = None
 PROD_STD = None
+PROD_QUANTILE_LOWER = None  # Min bounds (renamed for backward compatibility)
+PROD_QUANTILE_UPPER = None  # Max bounds (renamed for backward compatibility)
 
 
 @app.on_event("startup")
 def load_csv_on_startup():
-    global PROD_DF, PROD_MEAN, PROD_STD
+    global PROD_DF, PROD_MEAN, PROD_STD, PROD_QUANTILE_LOWER, PROD_QUANTILE_UPPER
 
     if not os.path.exists(CSV_PATH):
         PROD_DF, PROD_MEAN, PROD_STD = None, None, None
+        PROD_QUANTILE_LOWER, PROD_QUANTILE_UPPER = None, None
         print(f"[WARN] CSV not found: {CSV_PATH}")
         return
 
@@ -94,14 +97,20 @@ def load_csv_on_startup():
     existing = [c for c in RAW_NUM_COLS if c in PROD_DF.columns]
     if len(existing) == 0:
         PROD_MEAN, PROD_STD = None, None
+        PROD_QUANTILE_LOWER, PROD_QUANTILE_UPPER = None, None
         print(f"[WARN] CSV loaded but numeric cols not found. CSV cols: {list(PROD_DF.columns)}")
         return
 
     PROD_MEAN = PROD_DF[existing].mean(numeric_only=True)
     PROD_STD = PROD_DF[existing].std(numeric_only=True).replace(0, 1.0)
+    
+    # Use MIN/MAX bounds instead of quantiles (all CSV data is in-distribution)
+    PROD_QUANTILE_LOWER = PROD_DF[existing].min()
+    PROD_QUANTILE_UPPER = PROD_DF[existing].max()
 
     print(f"[INFO] CSV loaded: {CSV_PATH} | shape={PROD_DF.shape}")
     print(f"[INFO] CSV mean/std computed for cols: {existing}")
+    print(f"[INFO] Min/Max bounds computed for anomaly detection (all CSV data in-distribution)")
 
 
 # =========================================================
@@ -141,6 +150,38 @@ def build_features_for_model(data: SensorInput) -> pd.DataFrame:
 
 
 # =========================================================
+# Helper: Check if data is out of distribution
+# =========================================================
+def is_out_of_distribution(data: SensorInput) -> bool:
+    """
+    Check if input data is outside the min/max range from CSV.
+    Returns True if ANY feature is out of bounds (anomaly).
+    """
+    if PROD_QUANTILE_LOWER is None or PROD_QUANTILE_UPPER is None:
+        return False  # No bounds available, skip check
+    
+    checks = {
+        "Air temperature [K]": data.air_temperature,
+        "Process temperature [K]": data.process_temperature,
+        "Rotational speed [rpm]": data.rotational_speed,
+        "Torque [Nm]": data.torque,
+        "Tool wear [min]": data.tool_wear,
+    }
+    
+    for col, value in checks.items():
+        if col not in PROD_QUANTILE_LOWER or col not in PROD_QUANTILE_UPPER:
+            continue
+        
+        lower = float(PROD_QUANTILE_LOWER[col])
+        upper = float(PROD_QUANTILE_UPPER[col])
+        
+        if value < lower or value > upper:
+            return True  # Out of distribution
+    
+    return False  # All features within bounds
+
+
+# =========================================================
 # Helper: distribution info (z-score) dari CSV produksi
 # (buat pembelajaran, TIDAK masuk ke model)
 # =========================================================
@@ -168,25 +209,22 @@ def get_distribution_info(data: SensorInput):
 # =========================================================
 @app.post("/predict")
 def predict(data: SensorInput):
-    # fitur untuk model (tanpa adaptasi)
+    # Check distribution bounds FIRST (before model)
+    if is_out_of_distribution(data):
+        return {
+            "status": "anomaly",
+            "message": "Data outside production distribution (min-max range from CSV)"
+        }
+    
+    # Build features for model (tanpa adaptasi)
     df = build_features_for_model(data)
     X = df[FEATURE_COLUMNS]
 
-    # Scaling untuk anomaly + binary (sesuai training)
+    # Scaling untuk binary classification (sesuai training)
     X_bin_scaled = scaler_bin.transform(X)
     X_bin_scaled_df = pd.DataFrame(X_bin_scaled, columns=FEATURE_COLUMNS)
 
-    # IsolationForest (pakai numpy karena fitted tanpa feature names)
-    anomaly_flag = iso.predict(X_bin_scaled)[0]
-    dist_info = get_distribution_info(data)
-
-    if anomaly_flag == -1:
-        return {
-            "status": "anomaly",
-            "message": "Unknown / Anomaly detected"
-        }
-
-    # Binary classification
+    # Binary classification (failure vs normal)
     is_failure = int(binary_model.predict(X_bin_scaled_df)[0])
     if is_failure == 0:
         return {
@@ -194,7 +232,7 @@ def predict(data: SensorInput):
             "prediction": "Normal"
         }
 
-    # Multiclass classification
+    # Multiclass classification (failure type)
     X_multi_scaled = scaler_m.transform(X)
     X_multi_scaled_df = pd.DataFrame(X_multi_scaled, columns=FEATURE_COLUMNS)
     failure_class = int(multi_model.predict(X_multi_scaled_df)[0])
@@ -214,4 +252,16 @@ def health_check():
     return {
         "status": "API is running",
         "csv_loaded": PROD_DF is not None
+    }
+
+
+@app.get("/debug/bounds")
+def debug_bounds():
+    """Debug endpoint to check quantile bounds"""
+    if PROD_QUANTILE_LOWER is None or PROD_QUANTILE_UPPER is None:
+        return {"error": "Quantile bounds not loaded"}
+    
+    return {
+        "lower_bounds": PROD_QUANTILE_LOWER.to_dict(),
+        "upper_bounds": PROD_QUANTILE_UPPER.to_dict()
     }
