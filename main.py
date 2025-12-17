@@ -213,7 +213,7 @@ def predict(data: SensorInput):
     if is_out_of_distribution(data):
         return {
             "status": "anomaly",
-            "message": "Data outside production distribution (min-max range from CSV)"
+            "message": "Data outside production distribution"
         }
     
     # Build features for model (tanpa adaptasi)
