@@ -183,8 +183,7 @@ def predict(data: SensorInput):
     if anomaly_flag == -1:
         return {
             "status": "anomaly",
-            "message": "Unknown / Anomaly detected",
-            "distribution_info": dist_info
+            "message": "Unknown / Anomaly detected"
         }
 
     # Binary classification
@@ -192,8 +191,7 @@ def predict(data: SensorInput):
     if is_failure == 0:
         return {
             "status": "normal",
-            "prediction": "Normal",
-            "distribution_info": dist_info
+            "prediction": "Normal"
         }
 
     # Multiclass classification
@@ -204,8 +202,7 @@ def predict(data: SensorInput):
     return {
         "status": "failure",
         "failure_type": LABEL_MAP.get(failure_class, "Unknown"),
-        "failure_code": failure_class,
-        "distribution_info": dist_info
+        "failure_code": failure_class
     }
 
 
