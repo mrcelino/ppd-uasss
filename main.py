@@ -3,8 +3,9 @@ from pydantic import BaseModel
 import pandas as pd
 import numpy as np
 import joblib
+import os
 
-# Load models & preprocessors
+# Load models & preprocessors (sekali saat app start)
 iso = joblib.load("model_iso.pkl")
 binary_model = joblib.load("model_binary_best.pkl")
 multi_model = joblib.load("model_multi_best.pkl")
@@ -16,19 +17,40 @@ scaler_m = joblib.load("scaler_m.pkl")
 app = FastAPI(
     title="Predictive Maintenance API",
     description="Anomaly Detection + Failure Classification API",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url="/swagger",      
+    redoc_url="/redoc",
+    openapi_url="/openapi.json"
 )
+
+# Load CSV dataset 
+CSV_PATH = os.getenv("CSV_PATH", "sensor_readings_rows.csv")
+DATASET_DF = None
+
+@app.on_event("startup")
+def load_csv_on_startup():
+    """
+    Load CSV sekali saat FastAPI startup.
+    Data ini TIDAK mempengaruhi prediksi model.
+    """
+    global DATASET_DF
+    if os.path.exists(CSV_PATH):
+        DATASET_DF = pd.read_csv(CSV_PATH)
+        print(f"[INFO] CSV loaded: {CSV_PATH} | shape={DATASET_DF.shape}")
+    else:
+        DATASET_DF = None
+        print(f"[WARN] CSV not found: {CSV_PATH}")
 
 # Input schema (JSON)
 class SensorInput(BaseModel):
-    type: str                     
-    air_temperature: float        
-    process_temperature: float    
-    rotational_speed: float       
-    torque: float                 
-    tool_wear: float              
+    type: str                     # "L", "M", "H"
+    air_temperature: float        # Kelvin
+    process_temperature: float    # Kelvin
+    rotational_speed: float       # rpm
+    torque: float                 # Nm
+    tool_wear: float              # minutes
 
-# Feature engineering
+# Feature engineering 
 def build_features(data: SensorInput) -> pd.DataFrame:
     df = pd.DataFrame([{
         "Type": data.type,
@@ -39,16 +61,15 @@ def build_features(data: SensorInput) -> pd.DataFrame:
         "Tool wear [min]": data.tool_wear,
     }])
 
-    # Encode Type
+    # Encode Type (pakai encoder dari training)
     df["Type"] = type_encoder.transform(df["Type"])
 
-    # Feature engineering (HARUS sama)
+    # Feature engineering
     df["Temp_Diff"] = df["Process temperature [K]"] - df["Air temperature [K]"]
     df["Torque_x_Wear"] = df["Torque [Nm]"] * df["Tool wear [min]"]
     df["Speed_per_Torque"] = df["Rotational speed [rpm]"] / (df["Torque [Nm]"] + 1)
 
     return df
-
 
 FEATURE_COLUMNS = [
     "Type",
@@ -91,7 +112,6 @@ def predict(data: SensorInput):
 
     # 4. Binary classification
     is_failure = int(binary_model.predict(X_bin_scaled)[0])
-
     if is_failure == 0:
         return {
             "status": "normal",
